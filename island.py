@@ -1,5 +1,5 @@
 """
-Dynamic Island for Windows  -  v2.6
+Dynamic Island for Windows  -  v3.1
 ===================================
 * Solid pill with soft shadow, tinted by the album cover while music plays
 * Real Bluetooth on/off tile
@@ -10,6 +10,9 @@ Dynamic Island for Windows  -  v2.6
 import os
 import sys
 import json
+import math
+import random
+import shutil
 import time
 import threading
 import subprocess
@@ -25,7 +28,7 @@ import bluetooth
 import winkeys
 
 from PySide6.QtCore import (
-    Qt, QTimer, QPropertyAnimation, QRect, QRectF, QPointF, QPoint,
+    Qt, QTimer, QPropertyAnimation, QVariantAnimation, QRect, QRectF, QPointF, QPoint,
     QEasingCurve, Signal, QObject,
 )
 from PySide6.QtGui import (
@@ -38,11 +41,12 @@ from PySide6.QtWidgets import (
     QMenu, QDialog, QTextEdit, QGraphicsOpacityEffect, QSystemTrayIcon,
 )
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 # ------------------------------- CONFIG -------------------------------
 COLLAPSED_W, COLLAPSED_H = 236, 36
-EXPANDED_W,  EXPANDED_H  = 440, 240
+EXPANDED_W,  EXPANDED_H  = 440, 248       # height for one row of quick-app tiles
+TILE, TILE_GAP, TILES_PER_ROW = 32, 8, 10
 TOP_MARGIN   = 79
 ANIM_MS      = 260
 SHADOW       = 16          # transparent margin around the pill that holds the shadow
@@ -53,7 +57,8 @@ TEXT_FAMILIES = ["Segoe UI Variable Text", "Segoe UI", "Inter", "Arial"]
 IPC_NAME     = "DynamicIsland.single-instance"
 
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")          # yours, not tracked by git
+CONFIG_DEFAULT_PATH = os.path.join(BASE_DIR, "config.default.json")
 NOTES_PATH  = os.path.join(BASE_DIR, "notes.txt")
 LOG_PATH    = os.path.join(BASE_DIR, "island.log")
 
@@ -87,6 +92,17 @@ DEFAULT_CONFIG = {
 # ----------------------------------------------------------------------
 
 ICON_FAMILY = None
+CONFIG_BROKEN = False      # True when config.json could not be read: never overwrite it then
+
+
+def atomic_write(path, text):
+    """Write to a temp file, then swap it in, so a crash never leaves a half-written file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def log(msg):
@@ -120,21 +136,42 @@ def icon_font(px):
     return f
 
 
+def _copy(obj):
+    return json.loads(json.dumps(obj))
+
+
 def load_config():
-    cfg = None
-    if os.path.exists(CONFIG_PATH):
+    """Read config.json. A broken file is backed up and left alone, never replaced."""
+    global CONFIG_BROKEN
+    if not os.path.exists(CONFIG_PATH):
+        # first run: start from the shipped template (or the built-in defaults)
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
+            shutil.copyfile(CONFIG_DEFAULT_PATH, CONFIG_PATH)
         except Exception:
-            cfg = None
+            save_config(_copy(DEFAULT_CONFIG))
+    cfg = None
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("top level must be an object { ... }")
+    except FileNotFoundError:
+        cfg = None
+    except Exception as e:
+        CONFIG_BROKEN = True
+        backup = CONFIG_PATH + ".broken"
+        try:
+            shutil.copyfile(CONFIG_PATH, backup)
+        except Exception:
+            pass
+        log(f"config.json could not be read ({e}). Using defaults for this run; "
+            f"your file is untouched (copy in config.json.broken). Fix it and restart.")
+        cfg = None
     if cfg is None:
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-        save_config(cfg)
-        return cfg
+        return _copy(DEFAULT_CONFIG)
     cfg.pop("update", None)           # the self-updater was removed
     for k, v in DEFAULT_CONFIG.items():
-        cfg.setdefault(k, json.loads(json.dumps(v)))
+        cfg.setdefault(k, _copy(v))
     # migrate: the old Bluetooth tile only opened Settings; make it a real toggle
     for e in cfg.get("quick_apps", []):
         if e.get("label") == "Bluetooth" and e.get("type") == "uri":
@@ -145,11 +182,12 @@ def load_config():
 
 
 def save_config(cfg):
+    if CONFIG_BROKEN:
+        return          # don't replace a file the user is still fixing
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
+        atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2, ensure_ascii=False))
+    except Exception as e:
+        log(f"could not save config.json: {e!r}")
 
 
 def launch(entry):
@@ -225,10 +263,14 @@ def tile_qss(color, active):
     rgb = f"{c.red()},{c.green()},{c.blue()}"
     hi = c.lighter(130).name()
     if active:
-        return (f"QPushButton{{background:rgba({rgb},26%);color:{hi};border:none;border-radius:10px;}}"
-                f"QPushButton:hover{{background:rgba({rgb},38%);}}")
-    return ("QPushButton{background:rgba(255,255,255,7%);color:#d0d0d8;border:none;border-radius:10px;}"
-            f"QPushButton:hover{{background:rgba({rgb},24%);color:{hi};}}")
+        return (f"QPushButton{{background:rgba({rgb},28%);color:{hi};"
+                f"border:1px solid rgba({rgb},45%);border-radius:10px;}}"
+                f"QPushButton:hover{{background:rgba({rgb},40%);}}"
+                f"QPushButton:pressed{{background:rgba({rgb},52%);}}")
+    return ("QPushButton{background:rgba(255,255,255,7%);color:#d0d0d8;"
+            "border:1px solid rgba(255,255,255,5%);border-radius:10px;}"
+            f"QPushButton:hover{{background:rgba({rgb},22%);color:{hi};border:1px solid rgba({rgb},30%);}}"
+            f"QPushButton:pressed{{background:rgba({rgb},34%);}}")
 
 
 # ----------------------------- small widgets -----------------------------
@@ -279,55 +321,163 @@ class BatteryIcon(QWidget):
 
 
 class EqIcon(QWidget):
-    PATTERN = [(0.45, 1.0, 0.6), (0.9, 0.5, 0.85), (0.6, 0.9, 0.4), (1.0, 0.6, 0.75)]
+    """Four bars that glide smoothly between random heights while music plays."""
+    BARS = 4
 
     def __init__(self):
         super().__init__()
-        self.setFixedSize(14, 12)
-        self.phase, self.color = 0, QColor(DEFAULT_ACCENT)
+        self.setFixedSize(16, 14)
+        self.color = QColor(DEFAULT_ACCENT)
+        self._cur = [0.3] * self.BARS
+        self._tgt = [random.uniform(0.2, 1.0) for _ in range(self.BARS)]
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)           # ~20 fps, only while visible and playing
+        self._timer.timeout.connect(self._step)
 
-    def step(self):
-        self.phase = (self.phase + 1) % len(self.PATTERN)
+    def run(self, on):
+        if on and not self._timer.isActive():
+            self._timer.start()
+        elif not on and self._timer.isActive():
+            self._timer.stop()
+
+    def _step(self):
+        for i in range(self.BARS):
+            self._cur[i] += (self._tgt[i] - self._cur[i]) * 0.28
+            if abs(self._tgt[i] - self._cur[i]) < 0.06:
+                self._tgt[i] = random.uniform(0.15, 1.0)
         self.update()
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setPen(Qt.NoPen)
-        p.setBrush(self.color)
-        for i, f in enumerate(self.PATTERN[self.phase]):
-            h = 3 + 9 * f
-            p.drawRoundedRect(QRectF(i * 5, 12 - h, 3, h), 1.5, 1.5)
+        g = QLinearGradient(0, 0, 0, self.height())
+        top = QColor(self.color).lighter(135)
+        g.setColorAt(0.0, top)
+        g.setColorAt(1.0, self.color)
+        p.setBrush(QBrush(g))
+        H = self.height()
+        for i, f in enumerate(self._cur):
+            h = 3 + (H - 3) * f
+            p.drawRoundedRect(QRectF(i * 4.3, H - h, 2.6, h), 1.3, 1.3)
         p.end()
 
 
 class ProgressBar(QWidget):
+    """Thin timeline; grows and shows a knob on hover, can be clicked or dragged to seek."""
     seek = Signal(float)
 
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(10)
+        self.setFixedHeight(14)
         self.frac, self.color = 0.0, QColor(DEFAULT_ACCENT)
         self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._hover = False
+        self._drag = None            # fraction while dragging
 
     def set_value(self, frac, color):
         self.frac, self.color = max(0.0, min(1.0, frac)), color
         self.update()
 
+    def dragging(self):
+        return self._drag is not None
+
+    def _frac_at(self, e):
+        return max(0.0, min(1.0, e.position().x() / max(1, self.width())))
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
     def mousePressEvent(self, e):
-        self.seek.emit(max(0.0, min(1.0, e.position().x() / max(1, self.width()))))
+        if e.button() == Qt.LeftButton:
+            self._drag = self._frac_at(e)
+            self.update()
+        e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self._drag = self._frac_at(e)
+            self.update()
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is not None and e.button() == Qt.LeftButton:
+            f = self._frac_at(e)
+            self.frac, self._drag = f, None
+            self.seek.emit(f)
+            self.update()
         e.accept()
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setPen(Qt.NoPen)
-        y = (self.height() - 3) / 2
-        p.setBrush(QColor(255, 255, 255, 30))
-        p.drawRoundedRect(QRectF(0, y, self.width(), 3), 1.5, 1.5)
-        if self.frac > 0:
-            p.setBrush(self.color)
-            p.drawRoundedRect(QRectF(0, y, max(3.0, self.width() * self.frac), 3), 1.5, 1.5)
+        active = self._hover or self._drag is not None
+        th = 5.0 if active else 3.0
+        y = (self.height() - th) / 2
+        W = float(self.width())
+        frac = self._drag if self._drag is not None else self.frac
+        p.setBrush(QColor(255, 255, 255, 34))
+        p.drawRoundedRect(QRectF(0, y, W, th), th / 2, th / 2)
+        if frac > 0:
+            g = QLinearGradient(0, 0, W, 0)
+            c0 = QColor(self.color)
+            c0.setAlpha(170)
+            g.setColorAt(0.0, c0)
+            g.setColorAt(1.0, QColor(self.color).lighter(120))
+            p.setBrush(QBrush(g))
+            p.drawRoundedRect(QRectF(0, y, max(th, W * frac), th), th / 2, th / 2)
+        if active:
+            x = max(5.0, min(W - 5.0, W * frac))
+            glow = QColor(self.color)
+            glow.setAlpha(70)
+            p.setBrush(glow)
+            p.drawEllipse(QPointF(x, self.height() / 2), 7, 7)
+            p.setBrush(QColor(255, 255, 255))
+            p.drawEllipse(QPointF(x, self.height() / 2), 5, 5)
+        p.end()
+
+
+class StatMeter(QWidget):
+    """'CPU  [=====    ] 42%' drawn as one small widget."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.name, self.value = name, None
+        self.setFixedSize(150, 14)
+
+    def set_value(self, v):
+        v = None if v is None else int(max(0, min(100, v)))
+        if v != self.value:
+            self.value = v
+            self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setFont(text_font(8, QFont.Weight.DemiBold))
+        p.setPen(QColor(TXT_DIM))
+        p.drawText(QRectF(0, 0, 32, self.height()), Qt.AlignLeft | Qt.AlignVCenter, self.name)
+        bar = QRectF(34, (self.height() - 4) / 2, 80, 4)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 26))
+        p.drawRoundedRect(bar, 2, 2)
+        v = self.value
+        if v is not None:
+            col = QColor(BAD) if v >= 90 else QColor(WARN) if v >= 70 else QColor(200, 200, 210)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(bar.x(), bar.y(), max(4.0, bar.width() * v / 100.0), bar.height()), 2, 2)
+        p.setPen(QColor(TXT_DIM))
+        p.drawText(QRectF(bar.right() + 6, 0, 30, self.height()), Qt.AlignLeft | Qt.AlignVCenter,
+                   "--" if v is None else f"{v}%")
         p.end()
 
 
@@ -464,20 +614,37 @@ class NotesDialog(QDialog):
                 self.edit.setPlainText(f.read())
         except FileNotFoundError:
             pass
-        self.edit.textChanged.connect(self._save)
+        except Exception as e:
+            log(f"could not read notes.txt: {e!r}")
+        # save shortly after typing stops (not on every key), and always on close
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(500)
+        self._save_timer.timeout.connect(self._save)
+        self.edit.textChanged.connect(self._save_timer.start)
 
     def _save(self):
+        self._save_timer.stop()
         try:
-            with open(NOTES_PATH, "w", encoding="utf-8") as f:
-                f.write(self.edit.toPlainText())
-        except Exception:
-            pass
+            atomic_write(NOTES_PATH, self.edit.toPlainText())
+        except Exception as e:
+            log(f"could not save notes.txt: {e!r}")
+
+    def done(self, r):
+        if self._save_timer.isActive():
+            self._save()
+        super().done(r)
+
+    def hideEvent(self, e):
+        if self._save_timer.isActive():
+            self._save()
+        super().hideEvent(e)
 
 
 # -------------------------------- island ---------------------------------
 
 class DynamicIsland(QWidget):
-    bt_state = Signal(object)
+    bt_state = Signal(object, int)     # (state, generation it belongs to)
 
     def __init__(self, cfg):
         super().__init__()
@@ -495,7 +662,18 @@ class DynamicIsland(QWidget):
         self._bt_btn = None
         self._bt_on = None
         self._bt_busy = False
+        self._bt_gen = 0               # bumped on every toggle, so older poll results are ignored
+        self._hover = False
         self.ipc = None
+        n_tiles = len(cfg.get("quick_apps", []))
+        self._tile_rows = max(1, math.ceil(n_tiles / TILES_PER_ROW))
+        self.exp_h = EXPANDED_H + (self._tile_rows - 1) * (TILE + TILE_GAP)
+
+        # cover colour changes glide instead of snapping
+        self._accent_anim = QVariantAnimation(self)
+        self._accent_anim.setDuration(450)
+        self._accent_anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self._accent_anim.valueChanged.connect(self._accent_step)
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -507,7 +685,7 @@ class DynamicIsland(QWidget):
         self.page_exp = self._build_expanded()
         self.page_col.setParent(self)
         self.page_exp.setParent(self)
-        self.page_exp.setFixedSize(EXPANDED_W, EXPANDED_H)
+        self.page_exp.setFixedSize(EXPANDED_W, self.exp_h)
         self.page_exp.hide()
         self.fx_exp = QGraphicsOpacityEffect(self.page_exp)
         self.page_exp.setGraphicsEffect(self.fx_exp)
@@ -638,7 +816,7 @@ class DynamicIsland(QWidget):
         cl.addLayout(row)
         bar_row = QHBoxLayout()
         bar_row.setSpacing(8)
-        self.np_pos, self.np_dur = QLabel("0:00"), QLabel("-:--")
+        self.np_pos, self.np_dur = QLabel("0:00"), QLabel("0:00")
         for lbl, al in ((self.np_pos, Qt.AlignRight), (self.np_dur, Qt.AlignLeft)):
             lbl.setFont(text_font(7.5, QFont.Weight.DemiBold))
             lbl.setStyleSheet(f"color:{TXT_DIM};")
@@ -653,14 +831,17 @@ class DynamicIsland(QWidget):
         lay.addWidget(card)
         self._style_play_button(False)
 
-        # quick apps
-        qa = QHBoxLayout()
-        qa.setSpacing(8)
-        for entry in self.cfg.get("quick_apps", []):
+        # quick apps: up to TILES_PER_ROW per row, extra tiles wrap onto a new row
+        rows = []
+        for i, entry in enumerate(self.cfg.get("quick_apps", [])):
+            if i % TILES_PER_ROW == 0:
+                qa = QHBoxLayout()
+                qa.setSpacing(TILE_GAP)
+                rows.append(qa)
             label = entry.get("label", "")
             color = entry.get("color", "#64748B")
             btn = QPushButton()
-            btn.setFixedSize(32, 32)
+            btn.setFixedSize(TILE, TILE)
             if ICON_FAMILY and label in ICONS:
                 btn.setText(ICONS[label])
                 btn.setFont(icon_font(15))
@@ -677,14 +858,14 @@ class DynamicIsland(QWidget):
                 btn.setContextMenuPolicy(Qt.CustomContextMenu)
                 btn.customContextMenuRequested.connect(lambda _p: open_bluetooth_settings())
             qa.addWidget(btn)
-        lay.addLayout(qa)
+        for qa in rows:
+            if qa is rows[-1] and len(rows) > 1:
+                qa.addStretch(1)          # a partly filled last row lines up on the left
+            lay.addLayout(qa)
 
         # stats
         stats = QHBoxLayout()
-        self.e_cpu, self.e_ram = QLabel("CPU --"), QLabel("RAM --")
-        for s in (self.e_cpu, self.e_ram):
-            s.setFont(text_font(8.5, QFont.Weight.DemiBold))
-            s.setStyleSheet(f"color:{TXT_DIM};")
+        self.e_cpu, self.e_ram = StatMeter("CPU"), StatMeter("RAM")
         stats.addWidget(self.e_cpu)
         stats.addStretch(1)
         stats.addWidget(self.e_ram)
@@ -727,18 +908,27 @@ class DynamicIsland(QWidget):
         r = QRectF(self.rect()).adjusted(S + 0.5, S + 0.5, -S - 0.5, -S - 0.5)
         radius = min(r.height() / 2.0, 30.0)
 
-        # soft drop shadow, built from fading outlines
-        p.setBrush(Qt.NoBrush)
-        reach = S - 4
-        for i in range(1, reach):
+        # soft drop shadow: stacked translucent fills, so it fades smoothly with no rings
+        p.setPen(Qt.NoPen)
+        reach = S - 2
+        for i in range(reach, 0, -1):
             t = 1.0 - i / reach
-            p.setPen(QPen(QColor(0, 0, 0, int(85 * t * t)), 1))
-            p.drawRoundedRect(r.translated(0, 4).adjusted(-i, -i, i, i), radius + i, radius + i)
+            p.setBrush(QColor(0, 0, 0, int(3 + 9 * t * t)))
+            p.drawRoundedRect(r.translated(0, 3).adjusted(-i, -i, i, i), radius + i, radius + i)
 
         path = QPainterPath()
         path.addRoundedRect(r, radius, radius)
         alpha = max(225, min(255, int(255 * float(self.appearance.get("fill_opacity", 0.98)))))
-        p.fillPath(path, QColor(10, 10, 12, alpha))
+        fill = QLinearGradient(r.topLeft(), r.bottomLeft())
+        fill.setColorAt(0.0, QColor(18, 18, 22, alpha))
+        fill.setColorAt(1.0, QColor(8, 8, 10, alpha))
+        p.fillPath(path, QBrush(fill))
+
+        # glass sheen across the top part of the pill
+        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + min(r.height(), 60)))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 14))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillPath(path, QBrush(sheen))
 
         # a faint wash of the cover colour in the top-left corner
         if self._has_art and self._media is not None:
@@ -755,12 +945,13 @@ class DynamicIsland(QWidget):
 
         # edge light: bright on top, fading down (accent coloured while playing)
         g = QLinearGradient(r.topLeft(), r.bottomLeft())
+        boost = 40 if self._hover else 0
         if self._media and self._media.get("playing"):
             top, bot = QColor(self._accent), QColor(self._accent)
-            top.setAlpha(150)
+            top.setAlpha(min(255, 150 + boost))
             bot.setAlpha(36)
         else:
-            top, bot = QColor(255, 255, 255, 70), QColor(255, 255, 255, 16)
+            top, bot = QColor(255, 255, 255, 70 + boost), QColor(255, 255, 255, 16)
         g.setColorAt(0.0, top)
         g.setColorAt(1.0, bot)
         p.setPen(QPen(QBrush(g), 1))
@@ -786,10 +977,14 @@ class DynamicIsland(QWidget):
         self.e_pct.setStyleSheet(f"color:{color};")
         self.c_pct.setStyleSheet(f"color:{TXT_DIM};")
 
-        if psutil is not None and self._state == "expanded":
+        if psutil is not None:
             try:
-                self.e_cpu.setText(f"CPU {int(psutil.cpu_percent(interval=None))}%")
-                self.e_ram.setText(f"RAM {int(psutil.virtual_memory().percent)}%")
+                # sampled every tick (cheap), so the figure is the last second, not
+                # an average over however long the panel was closed
+                cpu = psutil.cpu_percent(interval=None)
+                if self._state == "expanded":
+                    self.e_cpu.set_value(cpu)
+                    self.e_ram.set_value(psutil.virtual_memory().percent)
             except Exception:
                 pass
 
@@ -797,8 +992,7 @@ class DynamicIsland(QWidget):
         self.c_eq.setVisible(playing)
         self.c_art.setVisible(playing and self._has_art)
         self.c_eq.color = self._accent
-        if playing:
-            self.c_eq.step()
+        self.c_eq.run(playing and self.isVisible() and self._state == "collapsed")
 
     def _battery(self):
         if psutil is None:
@@ -821,10 +1015,12 @@ class DynamicIsland(QWidget):
         return f"{sec // 60}:{sec % 60:02d}"
 
     def _update_progress(self):
+        if self.np_bar.dragging():
+            return
         if not self._prog:
             self.np_bar.set_value(0, self._accent)
             self.np_pos.setText("0:00")
-            self.np_dur.setText("-:--")
+            self.np_dur.setText("0:00")
             return
         pos, dur, stamp, playing = self._prog
         if playing:
@@ -874,11 +1070,25 @@ class DynamicIsland(QWidget):
         self.update()
 
     def _set_accent(self, color):
-        if color.name() == self._accent.name():
+        running = self._accent_anim.state() == QVariantAnimation.State.Running
+        target = self._accent_anim.endValue() if running else self._accent
+        if QColor(color).name() == QColor(target).name():
             return
-        self._accent = color
+        self._accent_anim.stop()
+        self._accent_anim.setStartValue(QColor(self._accent))
+        self._accent_anim.setEndValue(QColor(color))
+        if self.isVisible():
+            self._accent_anim.start()
+        else:
+            self._accent_step(QColor(color))
+
+    def _accent_step(self, color):
+        self._accent = QColor(color)
         if self._has_art:
-            self.card.set_tint(color)
+            self.card.set_tint(self._accent)
+        self.c_eq.color = self._accent
+        self.np_bar.color = self._accent
+        self.np_bar.update()
         self.update()
 
     # ------------------------------ bluetooth ------------------------------
@@ -900,20 +1110,25 @@ class DynamicIsland(QWidget):
         if self._bt_busy:
             return
         self._bt_busy = True
+        self._bt_gen += 1
+        gen = self._bt_gen
 
         def work():
             res = bluetooth.toggle() if bluetooth.available() else None
             if res is None:
                 open_bluetooth_settings()      # no API / no permission: fall back to Settings
-            self.bt_state.emit(res if res is not None else bluetooth.get_state())
+            self.bt_state.emit(res if res is not None else bluetooth.get_state(), gen)
         threading.Thread(target=work, daemon=True).start()
 
     def _poll_bt(self):
         if self._bt_busy or not bluetooth.available():
             return
-        threading.Thread(target=lambda: self.bt_state.emit(bluetooth.get_state()), daemon=True).start()
+        gen = self._bt_gen
+        threading.Thread(target=lambda: self.bt_state.emit(bluetooth.get_state(), gen), daemon=True).start()
 
-    def _set_bt_state(self, state):
+    def _set_bt_state(self, state, gen):
+        if gen != self._bt_gen:
+            return              # a poll that started before the last toggle: stale, ignore it
         self._bt_busy = False
         self._bt_on = state
         if self._bt_btn is None:
@@ -967,7 +1182,7 @@ class DynamicIsland(QWidget):
         self._fade.setDuration(ANIM_MS + 70)
         self._fade.setKeyValues([(0.0, 0.0), (0.4, 0.0), (1.0, 1.0)])
         self._fade.start()
-        self._animate(EXPANDED_W, EXPANDED_H, True)
+        self._animate(EXPANDED_W, self.exp_h, True)
         self._refresh()
         self._poll_bt()
         self._bt_timer.start(5000)
@@ -982,6 +1197,7 @@ class DynamicIsland(QWidget):
         self._fade.setKeyValues([(0.0, self.fx_exp.opacity()), (1.0, 0.0)])
         self._fade.start()
         self._animate(COLLAPSED_W, COLLAPSED_H)
+        self._refresh()
 
     def _on_fade_done(self):
         if self._state == "collapsed":
@@ -1037,17 +1253,22 @@ class DynamicIsland(QWidget):
         else:
             self._timer.stop()
             self._bt_timer.stop()
+            self.c_eq.run(False)
 
     # ------------------------------- mouse -------------------------------
 
     def enterEvent(self, event):
         self._leave_timer.stop()
         self._enter_timer.start(110)      # small delay: no accidental expands when passing by
+        self._hover = True
+        self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._enter_timer.stop()
         self._leave_timer.start(160)
+        self._hover = False
+        self.update()
         super().leaveEvent(event)
 
     def _check_enter(self):
@@ -1139,11 +1360,17 @@ def main():
     app.setStyleSheet("QToolTip{background:#17171b;color:#f2f2f7;border:1px solid #2a2a30;"
                       "padding:5px 8px;border-radius:6px;}")
 
-    # Already running? Then this launch just toggles it and exits.
-    if signal_running_instance(b"toggle"):
+    startup = "--startup" in sys.argv      # launched by the Startup shortcut at login
+
+    # Already running? Then this launch just toggles it and exits
+    # (at login it only makes sure the island is shown, never hides it).
+    if signal_running_instance(b"show" if startup else b"toggle"):
         return
 
-    open(LOG_PATH, "w").close()
+    try:
+        open(LOG_PATH, "w").close()     # fresh log each start; a read-only folder must not stop us
+    except Exception:
+        pass
     init_icon_font()
     log(f"v{VERSION} starting; icon font = {ICON_FAMILY}; bluetooth api = {bluetooth.available()}; "
         f"media api = {media.available()}")
@@ -1172,6 +1399,22 @@ def main():
     tray.setContextMenu(tmenu)
     tray.activated.connect(lambda r: island.toggle_visible() if r == QSystemTrayIcon.Trigger else None)
     tray.show()
+    if CONFIG_BROKEN:
+        tray.showMessage("Dynamic Island",
+                         "config.json has an error, so default settings are used for now. "
+                         "Your file was not changed. See island.log.",
+                         QSystemTrayIcon.Warning, 8000)
+
+    # unsaved notes are written out on quit
+    app.aboutToQuit.connect(lambda: island._notes is not None and island._notes._save())
+
+    if startup:
+        # right after login the taskbar and screen layout can still be settling:
+        # re-place the pill once things are ready
+        def settle():
+            if island.isVisible() and island._state == "collapsed":
+                island.setGeometry(island._rect_for(COLLAPSED_W, COLLAPSED_H))
+        QTimer.singleShot(4000, settle)
 
     sys.exit(app.exec())
 

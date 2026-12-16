@@ -1,0 +1,11 @@
+# Your own settings and data (created on first run)
+config.json
+config.json.broken
+notes.txt
+island.log
+*.tmp
+
+# Python
+__pycache__/
+*.pyc
+.venv/

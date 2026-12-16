@@ -20,7 +20,7 @@
 - **Now playing:** works with Spotify, YouTube in a browser, VLC and anything else that uses Windows media controls. Shows the cover, a progress bar you can click to seek, and previous / play-pause / next buttons.
 - **Cover-tinted:** the card and glow pick up the colour of the album art.
 - **Real Bluetooth switch:** turn Bluetooth on and off with one click. The tile lights up when it's on.
-- **Quick apps:** Camera, Snipping Tool, screen recorder, Wi-Fi, Clock, Calculator, Settings and a notepad. You can change them in `config.json`.
+- **Quick apps:** Camera, Snipping Tool, screen recorder, Wi-Fi, Clock, Calculator, Settings and a notepad. You can change them in `config.json` (extra tiles wrap onto a second row).
 - **Global hotkey:** `Ctrl + Space` shows or hides the island instantly, even over admin windows.
 - **Light on resources:** polling stops while the island is hidden, and only one copy can run at a time.
 - **Tray icon:** a backup way to show, hide or quit it.
@@ -37,11 +37,13 @@ cd Laptop-Dynamic-Island
 run.bat
 ```
 
-`run.bat` installs everything and starts the island. After that, start it without a console window by double-clicking **`start-island.vbs`**.
+`run.bat` creates a private Python environment in `.venv`, installs everything there (only the first time, or when the requirements change) and starts the island. It also unblocks the downloaded files so Windows stops asking for permission to open them. After that, start it without a console window by double-clicking **`start-island.vbs`**.
 
 ### Start with Windows
 
-Double-click **`autostart-on.bat`**. It puts a shortcut in your Startup folder. Run **`autostart-off.bat`** to remove it. If you move the folder later, run off then on again.
+Run `run.bat` once, then double-click **`autostart-on.bat`**. It puts a shortcut in your Startup folder that starts `pythonw.exe` directly, so there is no "Do you want to open this file?" prompt at login. Run **`autostart-off.bat`** to remove it. If you move the folder later, run `autostart-on.bat` again.
+
+> Upgrading from an older version? Run `autostart-on.bat` again: it replaces the old shortcut, which went through `start-island.vbs` and caused the prompt.
 
 ## Using it
 
@@ -60,7 +62,7 @@ If `Ctrl + Space` is already taken by another program or an input method, the is
 
 ## Configuration
 
-Everything lives in `config.json` and is picked up the next time you start the island.
+Everything lives in `config.json` and is picked up the next time you start the island. It is created from `config.default.json` on first run and is not tracked by git, so `git pull` never conflicts with your settings. If the file has a mistake in it, the island starts with default settings, shows a tray message and leaves your file alone (a copy is kept as `config.json.broken`).
 
 | Key | Default | What it does |
 | --- | --- | --- |
@@ -98,6 +100,7 @@ Open **`island.log`** in the app folder. It records whether the hotkey registere
 | Nothing appears | Run `run.bat` and read the error. Python must be in PATH. |
 | "Nothing playing" while music plays | Run `run.bat` again so the optional media packages install. |
 | Bluetooth tile only opens Settings | The `winrt-Windows.Devices.Radios` package didn't install, or Windows refused access. |
+| Asked "Do you want to open this file?" at every login | Run `autostart-on.bat` again. It unblocks the folder and points the Startup shortcut straight at Python. |
 | Hotkey does nothing | Another app owns the shortcut. Change `hotkey` in `config.json`. |
 | Wrong position after changing monitors | Right-click the pill, then **Reset position to center**. |
 
