@@ -39,33 +39,6 @@ async def _current_session():
     return mgr.get_current_session()
 
 
-async def _info():
-    session = await _current_session()
-    if session is None:
-        return None
-    props = await session.try_get_media_properties_async()
-    playback = session.get_playback_info()
-    try:
-        playing = int(playback.playback_status) == 4   # 4 = PLAYING
-    except Exception:
-        playing = False
-    title = (props.title or "").strip()
-    artist = (props.artist or "").strip()
-    if not title and not artist:
-        return None
-    return {"title": title, "artist": artist, "playing": playing}
-
-
-def now_playing():
-    """Return {'title','artist','playing'} or None. Never raises."""
-    if not _AVAILABLE:
-        return None
-    try:
-        return asyncio.run(_info())
-    except Exception:
-        return None
-
-
 async def _snapshot():
     session = await _current_session()
     if session is None:
@@ -194,30 +167,6 @@ def _run(action: str):
         asyncio.run(_do(action))
     except Exception:
         pass
-
-
-async def _timeline():
-    session = await _current_session()
-    if session is None:
-        return None
-    tl = session.get_timeline_properties()
-    start = tl.start_time.total_seconds()
-    end = tl.end_time.total_seconds()
-    pos = tl.position.total_seconds()
-    dur = end - start
-    if dur <= 0:
-        return None
-    return (max(0.0, pos - start), dur)
-
-
-def timeline():
-    """Return (position_seconds, duration_seconds) or None."""
-    if not _AVAILABLE:
-        return None
-    try:
-        return asyncio.run(_timeline())
-    except Exception:
-        return None
 
 
 async def _seek(fraction):
